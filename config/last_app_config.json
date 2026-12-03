@@ -1,7 +1,7 @@
 {
   "led_reflection_area": {
-    "x": 1500,
-    "y": 2100,
+    "x": 800,
+    "y": 700,
     "width": 1200,
     "height": 800
   },
@@ -226,10 +226,10 @@
     "value": 4
   },
   "exposure_for_computation": {
-    "value": 5000.0
+    "value": 20000.0
   },
   "exposure_for_display": {
-    "value": 30000.0
+    "value": 3000.0
   },
   "exposure_for_slit_light": {
     "value": 30000.0

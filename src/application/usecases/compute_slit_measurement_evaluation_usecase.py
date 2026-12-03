@@ -155,7 +155,7 @@ class ComputeSlitMeasurementEvaluationUseCase:
 
     # フレーム上のスリット光点列が「直線とみなせる」と判定する決定係数(R^2)の閾値。
     # R^2 がこの値以上の場合は、画像上のブレに起因する補正（ステップ3・4）を省略する。
-    _FRAME_LINEARITY_R2_THRESHOLD = 0.99
+    _FRAME_LINEARITY_R2_THRESHOLD = 0.999
 
     @staticmethod
     def _slit_frame_adjusted_linear_residuals(
