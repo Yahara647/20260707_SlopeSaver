@@ -11,6 +11,7 @@ import numpy as np
 from logging import Logger
 
 from domain.value_objects.config_values.projection_alignment_led_number import ProjectionAlignmentLedNumber
+from domain.entities.rgb8_frame import Rgb8Frame
 from domain.value_objects.computed_values.red_bright_points_in_frame import RedBrightPointsInFrame
 from domain.value_objects.computed_values.led_numbers_in_frame import LedNumbersInFrame
 from domain.value_objects.computed_values.single_bright_point_in_frame import SingleBrightPointInFrame
@@ -43,7 +44,7 @@ class LedPositionDetectionService:
         prev_detected_points: Optional[RedBrightPointsInFrame],
         prev_detected_led_numbers: Optional['LedNumbersInFrame'],
         red_detector,  # 赤色点検出ロジック（既存）
-    ) -> Tuple[bool, Optional[RedBrightPointsInFrame], Optional[LedNumbersInFrame]]:
+    ) -> Tuple[bool, Optional[RedBrightPointsInFrame], Optional[LedNumbersInFrame], Optional[Rgb8Frame]]:
         """
         LED位置を検出する。
         
@@ -51,7 +52,8 @@ class LedPositionDetectionService:
         1. 前ループの検出LED番号から中央値を選ぶ（初回は LED 0）
         2. 選択したLEDだけを点灯して撮像
         3. 赤色点を1点検出し、そのLEDを基準点にする
-        4. 全LEDを点灯して撮像し、基準点から各LED番号を割り当てる
+        4. 全LEDを点灯して撮像し、3点未満なら最大0.5秒再取得する
+        5. 最後に取得した画像の検出点に、基準点から各LED番号を割り当てる
         
         Parameters
         ----------
@@ -64,14 +66,16 @@ class LedPositionDetectionService:
             
         Returns
         -------
-        (success, led_points_in_frame, led_numbers)
+        (success, led_points_in_frame, led_numbers, frame_all_on)
             success : bool
             led_points_in_frame : RedBrightPointsInFrame
                 LED投影座標
             led_numbers : LedNumbersInFrame
                 対応するLED番号
+            frame_all_on : Rgb8Frame, optional
+                最後に検出処理へ渡した全LED点灯画像
         """
-        
+        last_all_on_frame = None
         try:
             # --- ステップ1: 前ループから探索開始LED番号を決定 ---
             # 初回実行時は前フレームがないため、LED 0を点灯対象に設定
@@ -97,6 +101,8 @@ class LedPositionDetectionService:
             exposure = self.app_config.exposure_for_computation.value
 
             for attempt in range(num_leds):
+                if self._stop_requested():
+                    return False, None, None, last_all_on_frame
                 candidate_led = (start_led + attempt) % num_leds
 
                 if self.logger:
@@ -110,8 +116,12 @@ class LedPositionDetectionService:
                     continue
 
                 time.sleep(0.1)
+                if self._stop_requested():
+                    return False, None, None, last_all_on_frame
                 frame_single_on = self.camera_capture_service.capture_with_exposure(exposure)
 
+                if self._stop_requested():
+                    return False, None, None, last_all_on_frame
                 # 単LED撮像後はLEDを消灯する
                 self.led_control_service.turn_off_all()
 
@@ -141,22 +151,68 @@ class LedPositionDetectionService:
                 if not marker_point or not marker_led:
                     if self.logger:
                         self.logger.error("単LED基準点またはLED番号の生成に失敗")
-                    return False, None, None
+                    return False, None, None, last_all_on_frame
 
                 # 全LED撮像の直前だけ全点灯する
-                self.led_control_service.turn_on_all()
-                time.sleep(0.1)
-                frame_all_on = self.camera_capture_service.capture_with_exposure(exposure)
-
-                # 全LED撮像後はすぐに消灯し、以降の画像処理中は点灯させない
-                self.led_control_service.turn_off_all()
-
-                if frame_all_on is None:
+                if not self.led_control_service.turn_on_all():
                     if self.logger:
-                        self.logger.warning(f"LED {candidate_led} 基準での全LED点灯撮像に失敗。次の候補へ")
+                        self.logger.warning("全LED点灯に失敗。次の候補へ")
+                    if not self.led_control_service.turn_off_all() and self.logger:
+                        self.logger.error("全LED点灯失敗後のLED・元電源消灯に失敗")
                     continue
+                time.sleep(0.1)
+                if self._stop_requested():
+                    return False, None, None, last_all_on_frame
+                deadline = time.monotonic() + 0.5
+                detected_all_points = None
+                capture_count = 0
+                timed_out = False
+                try:
+                    while True:
+                        frame_all_on = self.camera_capture_service.capture_with_exposure(exposure)
+                        capture_count += 1
+                        if self.app_config.app_flags.shutdown:
+                            if self.logger:
+                                self.logger.info("LED位置検出: 終了要求により探索を中止します")
+                            return False, None, None, last_all_on_frame
+                        if frame_all_on is None:
+                            if self.logger:
+                                self.logger.warning("全LED点灯時の撮像に失敗")
+                        else:
+                            last_all_on_frame = frame_all_on
+                            detected_all_points = red_detector.detect(frame_all_on)
+                            if (detected_all_points is not None
+                                    and len(detected_all_points.coords_in_frame) >= 3):
+                                break
 
-                detected_all_points = red_detector.detect(frame_all_on)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        time.sleep(min(0.01, remaining))
+                        if self.app_config.app_flags.shutdown:
+                            if self.logger:
+                                self.logger.info("LED位置検出: 終了要求により探索を中止します")
+                            return False, None, None, last_all_on_frame
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                finally:
+                    if not self.led_control_service.turn_off_all() and self.logger:
+                        self.logger.error("全LED撮像後のLED・元電源消灯に失敗")
+
+                point_count = 0 if detected_all_points is None else len(detected_all_points.coords_in_frame)
+                if self.logger:
+                    if timed_out:
+                        self.logger.warning(
+                            f"全LED撮像: 0.5秒以内に3点以上を検出できませんでした: "
+                            f"撮像回数={capture_count}, 最後の画像の検出点数={point_count}"
+                        )
+                    else:
+                        self.logger.info(
+                            f"全LED撮像: 撮像回数={capture_count}, 検出点数={point_count}"
+                        )
+
                 if detected_all_points is None or detected_all_points.is_empty:
                     if self.logger:
                         self.logger.warning(f"LED {candidate_led} 基準での全LED点検出に失敗。次の候補へ")
@@ -180,18 +236,27 @@ class LedPositionDetectionService:
                         f"検出LED番号={led_numbers.led_nums.tolist()}"
                     )
                 
-                return True, led_points, led_numbers
+                return True, led_points, led_numbers, last_all_on_frame
 
             self.led_control_service.turn_off_all()
             if self.logger:
                 self.logger.error("全LEDを試しましたが、単一点灯で投影位置を検出できませんでした")
-            return False, None, None
+            return False, None, None, last_all_on_frame
             
         except Exception as e:
             if self.logger:
                 self.logger.exception(f"LED位置検出エラー: {e}")
-            return False, None, None
-    
+            return False, None, None, last_all_on_frame
+
+    def _stop_requested(self) -> bool:
+        if not self.app_config.app_flags.shutdown:
+            return False
+        if self.logger:
+            self.logger.info("LED位置検出: 終了要求により探索を中止します")
+        if not self.led_control_service.turn_off_all() and self.logger:
+            self.logger.error("LED位置検出: 終了時のLED・元電源消灯に失敗")
+        return True
+
     def _find_disappeared_point(
         self,
         points_all_on: RedBrightPointsInFrame,

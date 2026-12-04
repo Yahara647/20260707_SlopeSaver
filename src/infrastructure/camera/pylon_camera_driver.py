@@ -3,7 +3,7 @@
 from domain.interfaces.i_camera_service import ICameraService
 from domain.entities.rgb8_frame import Rgb8Frame
 from infrastructure.camera.camera_state import CameraState
-from pypylon import pylon
+from pypylon import pylon, genicam
 from datetime import datetime
 import threading
 import time
@@ -18,6 +18,7 @@ class PylonCameraDriver(ICameraService):
         self.state = state
         self.logger = logger
         self.camera: pylon.InstantCamera | None = None
+        self._exposure_settling_needed = False
 
         # 全メソッド共通の排他ロック
         self._lock = threading.Lock()
@@ -27,7 +28,8 @@ class PylonCameraDriver(ICameraService):
             return None
         try:
             nodemap = self.camera.GetNodeMap()
-            return nodemap.GetNode(node_name)
+            node = nodemap.GetNode(node_name)
+            return node if node is not None and genicam.IsAvailable(node) else None
         except Exception:
             return None
 
@@ -72,13 +74,14 @@ class PylonCameraDriver(ICameraService):
                 pass
 
             exposure_node = self._get_node("ExposureTime")
-            if exposure_node is None:
+            if exposure_node is None or not genicam.IsWritable(exposure_node):
                 exposure_node = self._get_node("ExposureTimeAbs")
-            if exposure_node is None:
-                raise RuntimeError("ExposureTime / ExposureTimeAbs node not available")
+            if exposure_node is None or not genicam.IsWritable(exposure_node):
+                raise RuntimeError("ExposureTime / ExposureTimeAbs node not available or writable")
 
             exposure_node.SetValue(float(exposure_us))
             self.state.exposure_time = float(exposure_us)
+            self._exposure_settling_needed = True
             return True
         except Exception as e:
             self.logger.error(f"露光設定失敗: {e}")
@@ -89,13 +92,19 @@ class PylonCameraDriver(ICameraService):
             return False
 
         gain_node = self._get_node("Gain")
-        if gain_node is None:
+        use_raw_gain = False
+        if gain_node is None or not genicam.IsWritable(gain_node):
             gain_node = self._get_node("GainRaw")
-        if gain_node is None:
+            use_raw_gain = True
+        if gain_node is None or not genicam.IsWritable(gain_node):
+            self.logger.warning("Gain / GainRaw node not available or writable")
             return False
 
         try:
-            gain_node.SetValue(float(gain_value))
+            if use_raw_gain:
+                gain_node.SetValue(int(gain_value))
+            else:
+                gain_node.SetValue(float(gain_value))
             self.state.gain = float(gain_value)
             return True
         except Exception as e:
@@ -124,6 +133,13 @@ class PylonCameraDriver(ICameraService):
                 self.camera.Open()
                 self.logger.info("CameraDriver: カメラ Open 成功")
 
+                packet_size_node = self._get_node("GevSCPSPacketSize")
+                packet_size = (
+                    int(packet_size_node.GetValue())
+                    if packet_size_node is not None and genicam.IsReadable(packet_size_node)
+                    else None
+                )
+
                 # --- UserSetDefault ---
                 try:
                     user_set_selector = self._get_node("UserSetSelector")
@@ -134,6 +150,14 @@ class PylonCameraDriver(ICameraService):
                             user_set_load.Execute()
                 except Exception as e:
                     self.logger.warning(f"UserSetDefault ロード中に例外: {e}")
+
+                # UserSetのロードで、NICに合わせたGigEパケットサイズを失わないようにする。
+                if packet_size is not None:
+                    packet_size_node = self._get_node("GevSCPSPacketSize")
+                    if packet_size_node is None or not genicam.IsWritable(packet_size_node):
+                        raise RuntimeError("GevSCPSPacketSize node not available or writable")
+                    packet_size_node.SetValue(packet_size)
+                    self.logger.info(f"CameraDriver: GigE パケットサイズ {packet_size} を維持しました")
 
                 # --- PixelFormat ---
                 try:
@@ -224,12 +248,21 @@ class PylonCameraDriver(ICameraService):
             try:
                 grab = self.camera.RetrieveResult(self.state.timeout, pylon.TimeoutHandling_Return)
 
-                if grab is None or not grab.GrabSucceeded():
-                    self.logger.error("CameraDriver: Grab 失敗")
+                if grab is None:
+                    self.logger.error("CameraDriver: Grab タイムアウト")
                     return None
 
-                raw = grab.Array
-                grab.Release()
+                try:
+                    if not grab.GrabSucceeded():
+                        self.logger.error(
+                            f"CameraDriver: Grab 失敗: {grab.GetErrorCode()} {grab.GetErrorDescription()}"
+                        )
+                        return None
+                    raw = grab.Array
+                    if raw is not None:
+                        raw = raw.copy()
+                finally:
+                    grab.Release()
 
                 if raw is None:
                     return None
@@ -271,10 +304,15 @@ class PylonCameraDriver(ICameraService):
                 # ---------------------------------------------------------
                 for i in range(3):
                     grab = self.camera.RetrieveResult(self.state.timeout, pylon.TimeoutHandling_Return)
-                    if grab is not None and grab.GrabSucceeded():
-                        grab.Release()
-                    else:
+                    if grab is None:
                         self.logger.warning("CameraDriver: set_exposure_time() 捨てフレーム取得失敗")
+                        continue
+                    try:
+                        if not grab.GrabSucceeded():
+                            self.logger.warning("CameraDriver: set_exposure_time() 捨てフレーム取得失敗")
+                    finally:
+                        grab.Release()
+                self._exposure_settling_needed = False
 
                 return True
 
@@ -329,13 +367,26 @@ class PylonCameraDriver(ICameraService):
             if self.camera is None:
                 raise RuntimeError("Camera not initialized")
 
-            nodemap = self.camera.GetNodeMap()
-            width_node = nodemap.GetNode("Width")
-            height_node = nodemap.GetNode("Height")
+            width_max = self._get_node("WidthMax")
+            height_max = self._get_node("HeightMax")
+            width_node = self._get_node("Width")
+            height_node = self._get_node("Height")
+            if (width_max is None or height_max is None
+                    or width_node is None or height_node is None
+                    or not genicam.IsReadable(width_max) or not genicam.IsReadable(height_max)):
+                raise RuntimeError("Camera ROI maximum size nodes are unavailable")
 
-            max_w = width_node.GetMax()
-            max_h = height_node.GetMax()
+            max_w = int(width_max.GetValue())
+            max_h = int(height_max.GetValue())
+            inc_w = int(width_node.GetInc())
+            inc_h = int(height_node.GetInc())
+            if max_w <= 0 or max_h <= 0 or inc_w <= 0 or inc_h <= 0:
+                raise RuntimeError("Camera ROI maximum size or increment is invalid")
 
+            max_w = (max_w // inc_w) * inc_w
+            max_h = (max_h // inc_h) * inc_h
+            if max_w <= 0 or max_h <= 0:
+                raise RuntimeError("Camera ROI maximum size is below its increment")
             return max_w, max_h
 
     def capture_with_exposure(self, exposure_us: float) -> Rgb8Frame | None:
@@ -349,9 +400,9 @@ class PylonCameraDriver(ICameraService):
                 self.logger.error("CameraDriver: capture_with_exposure() 呼び出し時に camera が None")
                 return None
 
+            original_exposure = float(self.state.exposure_time)
+            exposure_changed = False
             try:
-                original_exposure = float(self.state.exposure_time)
-                exposure_changed = False
 
                 if abs(original_exposure - float(exposure_us)) > 1e-9:
                     try:
@@ -367,24 +418,41 @@ class PylonCameraDriver(ICameraService):
                 # ---------------------------------------------------------
                 # ★ 捨てフレーム（Basler は露光変更後 2〜3 フレームが古い露光のまま）
                 # ---------------------------------------------------------
-                for i in range(3):
-                    grab = self.camera.RetrieveResult(self.state.timeout, pylon.TimeoutHandling_Return)
-                    if grab is not None and grab.GrabSucceeded():
-                        grab.Release()
-                    else:
-                        self.logger.warning("CameraDriver: 捨てフレーム取得失敗")
+                if exposure_changed or self._exposure_settling_needed:
+                    for i in range(3):
+                        grab = self.camera.RetrieveResult(self.state.timeout, pylon.TimeoutHandling_Return)
+                        if grab is None:
+                            self.logger.warning("CameraDriver: 捨てフレーム取得失敗")
+                            continue
+                        try:
+                            if not grab.GrabSucceeded():
+                                self.logger.warning(
+                                    f"CameraDriver: 捨てフレーム取得失敗: {grab.GetErrorCode()} {grab.GetErrorDescription()}"
+                                )
+                        finally:
+                            grab.Release()
+                    self._exposure_settling_needed = False
 
                 # ---------------------------------------------------------
                 # ★ 本番撮像
                 # ---------------------------------------------------------
                 grab = self.camera.RetrieveResult(self.state.timeout, pylon.TimeoutHandling_Return)
 
-                if grab is None or not grab.GrabSucceeded():
-                    self.logger.error("CameraDriver: Grab 失敗")
+                if grab is None:
+                    self.logger.error("CameraDriver: Grab タイムアウト")
                     return None
 
-                raw = grab.Array
-                grab.Release()
+                try:
+                    if not grab.GrabSucceeded():
+                        self.logger.error(
+                            f"CameraDriver: Grab 失敗: {grab.GetErrorCode()} {grab.GetErrorDescription()}"
+                        )
+                        return None
+                    raw = grab.Array
+                    if raw is not None:
+                        raw = raw.copy()
+                finally:
+                    grab.Release()
 
                 if raw is None:
                     return None
@@ -401,20 +469,14 @@ class PylonCameraDriver(ICameraService):
 
                 frame = Rgb8Frame.create(frame_array, datetime.now())
 
-                # ---------------------------------------------------------
-                # ★ 元の露光に戻す
-                # ---------------------------------------------------------
-                if exposure_changed:
-                    try:
-                        self._set_exposure_value(float(original_exposure))
-                    except Exception as e:
-                        self.logger.error(f"露光復帰失敗: {e}")
-
                 return frame
 
             except Exception as e:
                 self.logger.exception(f"capture_with_exposure() 中に例外発生: {e}")
                 return None
+            finally:
+                if exposure_changed and not self._set_exposure_value(original_exposure):
+                    self.logger.error("CameraDriver: 露光復帰失敗")
 
     # ============================================================
     # close()

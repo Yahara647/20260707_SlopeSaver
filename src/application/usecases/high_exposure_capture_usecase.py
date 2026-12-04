@@ -47,6 +47,7 @@ class HighExposureCaptureUseCase:
 
             if frame is None:
                 self._logger.warning("HighExposureCaptureUseCase: 撮像失敗（frame=None）")
+                time.sleep(0.1)
                 continue
 
             self._buffer.push(frame)

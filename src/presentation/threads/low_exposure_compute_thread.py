@@ -13,6 +13,7 @@ from domain.aggregates.calibration_preparation_result import CalibrationPreparat
 from domain.aggregates.projection_alignment_result import ProjectionAlignmentResult
 from domain.aggregates.slope_computation_result import SlopeComputationResult
 from domain.aggregates.measurement_evaluation_result import MeasurementEvaluationResult
+from domain.entities.rgb8_frame import Rgb8Frame
 
 from application.usecases.full_reflection_measurement_usecase import FullReflectionMeasurementUseCase
 from application.usecases.save_measurement_results_usecase import SaveMeasurementResultsUseCase
@@ -74,6 +75,7 @@ class LowExposureComputeThread:
 
         # 10秒周期保存用
         self._last_picture_save_time = 0.0
+        self._last_slit_picture_save_time = 0.0
         self._picture_save_interval = 10.0
         
         # スリット光処理用 - 新しいサービスを初期化
@@ -139,6 +141,8 @@ class LowExposureComputeThread:
 
             # Active のときだけ計算
             start = time.time()
+            frame_for_led = None
+            frame_for_slit = None
 
             # === 新しいシステムのみを実行 ===
             # ① ② 10秒ごと: LED位置検出と y-z マッピング生成
@@ -148,11 +152,13 @@ class LowExposureComputeThread:
                     self._logger.info("LED位置検出処理開始...")
                     
                     # LED位置検出（①）
-                    success, led_frame_points, led_numbers = self._led_position_detector.detect_led_positions(
+                    success, led_frame_points, led_numbers, frame_for_led = self._led_position_detector.detect_led_positions(
                         prev_detected_points=self._prev_led_points_in_frame,
                         prev_detected_led_numbers=self._prev_led_numbers_in_frame,
                         red_detector=self.usecase.compute_low_exposure_service.red_light_detection_service,
                     )
+                    if self.app_config.app_flags.shutdown:
+                        break
                     
                     if success:
                         self._prev_led_points_in_frame = led_frame_points
@@ -187,6 +193,9 @@ class LowExposureComputeThread:
                     self._logger.exception(f"LED位置検出エラー: {e}")
             
             
+            if self.app_config.app_flags.shutdown:
+                break
+
             # ③ ④ ⑤ ⑥ 毎ループ: スリット光検出→変換→法線→勾配計算
             if self._led_y_to_z_mapping is not None:
                 try:
@@ -274,23 +283,11 @@ class LowExposureComputeThread:
                     self._logger.exception(f"スリット光処理エラー: {e}")
 
 
-            # ★ 10秒に1回だけ画像保存
-            now = time.time()
+            if self.app_config.app_flags.shutdown:
+                break
 
-            if now - self._last_picture_save_time >= self._picture_save_interval:
-                try:
-                    self.usecase.single_led_detection_service.led_control_service.turn_on_all()
-                    pic_path = self.save_picture_usecase.execute(
-                        base_dir="output/picture_low_exposure",
-                        exposure=self.app_config.exposure_for_computation
-                    )
-                    # LED を全点灯状態に復旧（デフォルト状態を維持）
-                    self.usecase.single_led_detection_service.led_control_service.turn_on_all()
-                    if pic_path:
-                        self._logger.info(f"Saved periodic picture: {pic_path}")
-                    self._last_picture_save_time = now
-                except Exception as e:
-                    self._logger.error(f"Failed to save periodic picture: {e}")
+            now = time.time()
+            self._save_computation_frames(frame_for_led, frame_for_slit, now)
 
             # ★ 高露光画像の 10 秒周期保存（既存保存の 5 秒後に実行）
             now = time.time()
@@ -323,6 +320,38 @@ class LowExposureComputeThread:
             self._prev_save_mode = current_mode
 
         self._logger.info("LowExposureComputeThread: run() finished")
+
+    def _save_computation_frames(
+        self, frame_for_led: Rgb8Frame | None, frame_for_slit: Rgb8Frame | None, now: float
+    ) -> None:
+        if now - self._last_picture_save_time >= self._picture_save_interval:
+            try:
+                if frame_for_led is None:
+                    self._logger.warning("全LED計算画像がないため、画像保存をスキップ")
+                else:
+                    pic_path = self.save_picture_usecase.save_frame(
+                        "output/picture_low_exposure", frame_for_led
+                    )
+                    self.usecase.single_led_detection_service.led_control_service.turn_on_all()
+                    if pic_path:
+                        self._logger.info(f"Saved periodic picture: {pic_path}")
+            except Exception:
+                self._logger.exception("全LED計算画像の保存に失敗")
+            self._last_picture_save_time = now
+
+        if now - self._last_slit_picture_save_time >= self._picture_save_interval:
+            try:
+                if frame_for_slit is None:
+                    self._logger.warning("スリット光計算画像がないため、画像保存をスキップ")
+                else:
+                    pic_path = self.save_picture_usecase.save_frame(
+                        "output/picture_slit_light", frame_for_slit
+                    )
+                    if pic_path:
+                        self._logger.info(f"Saved slit picture: {pic_path}")
+            except Exception:
+                self._logger.exception("スリット光計算画像の保存に失敗")
+            self._last_slit_picture_save_time = now
 
     def _construct_slit_light_source_coords(
         self,

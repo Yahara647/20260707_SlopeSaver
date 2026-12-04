@@ -11,6 +11,10 @@ class ILedDriver(ABC):
         pass
 
     @abstractmethod
+    def set_led_states(self, states: dict[int, bool]) -> bool:
+        pass
+
+    @abstractmethod
     def close(self) -> None:
         pass
 

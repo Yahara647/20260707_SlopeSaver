@@ -179,30 +179,45 @@ class CameraSettingController:
         # ---------------------------------------------------------
         try:
             full_w, full_h = self.camera_service.get_max_resolution()
-            logger.info(f"CameraSettingController: ROI をフルフレームに変更 → {full_w}x{full_h}")
-            self.camera_service.set_roi(x=0, y=0, w=full_w, h=full_h)
         except Exception as e:
-            logger.error(f"CameraSettingController: フルフレーム ROI 設定に失敗: {e}")
+            logger.error(f"CameraSettingController: 最大 ROI の取得に失敗: {e}")
             return
 
-        # ---------------------------------------------------------
-        # ★ 2. フルフレーム画像を撮像
-        # ---------------------------------------------------------
-        frame = self.camera_service.capture_with_exposure(exposure_us)
-        if frame is None:
-            logger.error("CameraSettingController: ROI 用のフルフレーム画像が取得できませんでした")
-            return
-
-        full_image = frame.data
-
-        # ---------------------------------------------------------
-        # ★ 3. ROI を元に戻す
-        # ---------------------------------------------------------
+        restored = False
         try:
-            self.camera_service.set_roi(x=orig_x, y=orig_y, w=orig_w, h=orig_h)
-            logger.info("CameraSettingController: ROI を元に戻しました")
+            if not self.camera_service.set_roi(x=0, y=0, w=full_w, h=full_h):
+                logger.error("CameraSettingController: フルフレーム ROI 設定に失敗")
+                return
+            logger.info(f"CameraSettingController: ROI をフルフレームに変更 → {full_w}x{full_h}")
+
+            for attempt in range(4):
+                frame = self.camera_service.capture_with_exposure(exposure_us)
+                if frame is None:
+                    logger.error("CameraSettingController: ROI 用のフルフレーム画像が取得できませんでした")
+                    return
+                if frame.data.shape == (full_h, full_w):
+                    full_image = frame.data
+                    break
+                logger.warning(
+                    f"CameraSettingController: フルフレーム画像サイズが不一致: "
+                    f"期待={full_w}x{full_h}, 取得={frame.data.shape}, 試行={attempt + 1}/4"
+                )
+            else:
+                logger.error("CameraSettingController: フルフレーム画像を取得できませんでした")
+                return
         except Exception as e:
-            logger.error(f"CameraSettingController: ROI の復元に失敗: {e}")
+            logger.error(f"CameraSettingController: フルフレーム撮像に失敗: {e}")
+            return
+        finally:
+            try:
+                restored = self.camera_service.set_roi(x=orig_x, y=orig_y, w=orig_w, h=orig_h)
+                if restored:
+                    logger.info("CameraSettingController: ROI を元に戻しました")
+                else:
+                    logger.error("CameraSettingController: ROI の復元に失敗")
+            except Exception:
+                logger.exception("CameraSettingController: ROI の復元に失敗")
+        if not restored:
             return
 
         # ---------------------------------------------------------
@@ -227,21 +242,34 @@ class CameraSettingController:
         logger.info(f"CameraSettingController: ROI UI から取得 → x={x}, y={y}, w={w}, h={h}")
 
         # ---------------------------------------------------------
-        # ★ 5. AppConfig を更新
+        # ★ 5. 新 ROI を検証
         # ---------------------------------------------------------
         try:
             new_roi = LedReflectionArea(x=x, y=y, width=w, height=h)
-            self.config.led_reflection_area = new_roi
-            logger.info(f"CameraSettingController: ROI を更新しました → {new_roi}")
         except Exception as e:
-            logger.error(f"CameraSettingController: ROI の更新に失敗: {e}")
+            logger.error(f"CameraSettingController: ROI の検証に失敗: {e}")
             return
 
         # ---------------------------------------------------------
-        # ★ 6. カメラに新 ROI を適用
+        # ★ 6. カメラに新 ROI を適用してから設定を更新
         # ---------------------------------------------------------
+        applied = False
         try:
-            self.camera_service.set_roi(x=x, y=y, w=w, h=h)
+            applied = self.camera_service.set_roi(x=x, y=y, w=w, h=h)
+            if not applied:
+                logger.error("CameraSettingController: カメラ ROI 設定に失敗")
+                return
             logger.info("CameraSettingController: カメラに新 ROI を適用しました")
         except Exception as e:
             logger.error(f"CameraSettingController: カメラ ROI 設定に失敗: {e}")
+            return
+        finally:
+            if not applied:
+                try:
+                    if not self.camera_service.set_roi(x=orig_x, y=orig_y, w=orig_w, h=orig_h):
+                        logger.error("CameraSettingController: ROI の復元に失敗")
+                except Exception:
+                    logger.exception("CameraSettingController: ROI の復元に失敗")
+
+        self.config.led_reflection_area = new_roi
+        logger.info(f"CameraSettingController: ROI を更新しました → {new_roi}")

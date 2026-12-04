@@ -5,6 +5,7 @@ from datetime import datetime
 from logger.logger import logger
 
 from domain.interfaces.i_camera_service import ICameraService
+from domain.entities.rgb8_frame import Rgb8Frame
 from domain.value_objects.config_values.exposure_for_computation import ExposureForComputation
 
 from application.services.camera.camera_capture_service import CameraCaptureService
@@ -14,8 +15,8 @@ from PIL import Image
 
 class SavePictureUseCase:
     """
-    ExposureForComputation を使って撮像し、
-    base_dir/YYYYMMDD/picture/ に YYYYMMDD_HHMMSS.png を保存する UseCase。
+    撮像画像または受け取ったフレームを
+    base_dir/YYYYMMDD/picture/ に YYYYMMDD_HHMMSS.png で保存する。
     """
 
     def __init__(self, camera_service: ICameraService) -> None:
@@ -34,6 +35,9 @@ class SavePictureUseCase:
             self._logger.error("SavePictureUseCase: 撮像に失敗")
             return None
 
+        return self.save_frame(base_dir, frame)
+
+    def save_frame(self, base_dir: str, frame: Rgb8Frame) -> Path | None:
         # --- Rgb8Frame → PIL.Image に変換 ---
         try:
             np_img = frame.data
